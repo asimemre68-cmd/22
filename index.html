@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Ritim Ustası</title>
+
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" type="image/png" href="icon.png">
+    <link rel="apple-touch-icon" href="icon.png">
+    <meta name="theme-color" content="#00d4ff">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+
+    <style>
+        body {
+            margin: 0;
+            background-color: #000;
+            color: white;
+            font-family: 'Segoe UI', sans-serif;
+            overflow: hidden; /* Kaydırmayı engelle */
+            touch-action: none; /* Mobilde dokunmatik gecikmelerini önle */
+            user-select: none; /* Metin seçimini engelle */
+            -webkit-user-select: none;
+        }
+
+        #game-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            background: #111;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* Arayüz Katmanı */
+        #ui-layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.9);
+            z-index: 20;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+
+        h1 { color: #00d4ff; text-transform: uppercase; margin-bottom: 10px; font-size: 2rem; }
+
+        .controls {
+            width: 100%;
+            max-width: 400px;
+            background: #222;
+            padding: 20px;
+            border-radius: 12px;
+            text-align: center;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+        }
+
+        .slider-group { margin: 15px 0; text-align: left; }
+        label { font-size: 0.9rem; color: #aaa; display: block; margin-bottom: 5px; }
+        input[type=range] { width: 100%; accent-color: #00d4ff; cursor: pointer; }
+        
+        input[type="file"] { margin: 20px 0; width: 100%; font-size: 0.9rem; }
+
+        button {
+            background: #00d4ff; border: none; padding: 15px 0; width: 100%;
+            font-size: 1.2rem; font-weight: bold; border-radius: 8px; color: #000;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background: #fff; }
+        button:disabled { background: #444; color: #888; cursor: not-allowed; }
+
+        /* Oyun İçi Bilgiler HUD */
+        #hud {
+            position: absolute;
+            top: 20px; left: 20px; right: 20px;
+            display: flex; justify-content: space-between;
+            pointer-events: none;
+            z-index: 10;
+            font-size: 1.2rem; font-weight: bold;
+            text-shadow: 0 2px 4px black;
+        }
+
+        .hit-feedback {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 3rem; font-weight: bold;
+            opacity: 0; pointer-events: none;
+            transition: opacity 0.2s;
+            z-index: 15; text-shadow: 0 0 10px rgba(0,0,0,0.8);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <canvas id="gameCanvas"></canvas>
+
+        <div id="hud" style="display:none;">
+            <div>SKOR: <span id="score">0</span></div>
+            <div style="color: #ff0055;">x<span id="combo">0</span></div>
+        </div>
+
+        <div id="feedback" class="hit-feedback">MÜKEMMEL!</div>
+
+        <div id="ui-layer">
+            <h1>Ritim Ustası</h1>
+            <div class="controls">
+                <p style="font-size: 0.9rem; color: #ccc;">MP3 dosyanı seç ve başla.</p>
+                <input type="file" id="audioInput" accept="audio/*">
+                
+                <div class="slider-group">
+                    <label>Düşüş Hızı: <span id="speedVal">5</span></label>
+                    <input type="range" id="speedInput" min="3" max="15" value="5">
+                </div>
+
+                <div class="slider-group">
+                    <label>Nota Sıklığı (Hassasiyet): <span id="sensVal">Orta</span></label>
+                    <input type="range" id="sensInput" min="150" max="240" value="190" style="direction: rtl"> 
+                </div>
+                
+                <button id="startBtn" disabled>BAŞLAT</button>
+                <p style="font-size: 0.8rem; margin-top:10px; color:#666;">Telefonda ekranın soluna, ortasına veya sağına dokun.</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- AYARLAR ---
+        let noteSpeed = 5;
+        let beatThreshold = 190;
+        const maxSilenceDuration = 1000;
+        let laneCount = 3;
+        
+        // --- DOM ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const uiLayer = document.getElementById('ui-layer');
+        const hud = document.getElementById('hud');
+        const scoreEl = document.getElementById('score');
+        const comboEl = document.getElementById('combo');
+        const feedbackEl = document.getElementById('feedback');
+        const startBtn = document.getElementById('startBtn');
+        const audioInput = document.getElementById('audioInput');
+        
+        // --- GAME STATE ---
+        let canvasWidth, canvasHeight, laneWidth, hitZoneY;
+        let audioContext, analyser, source;
+        let dataArray;
+        let gameState = 'MENU';
+        let notes = [];
+        let score = 0;
+        let combo = 0;
+        let lastSpawnTime = 0;
+        let lanesActive = [false, false, false];
+
+        // --- RESIZE & INIT ---
+        function resize() {
+            canvasWidth = window.innerWidth;
+            canvasHeight = window.innerHeight;
+            canvas.width = canvasWidth;
+            canvas.height = canvasHeight;
+            laneWidth = canvasWidth / laneCount;
+            hitZoneY = canvasHeight * 0.85;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // UI Listeners
+        document.getElementById('speedInput').oninput = function() {
+            noteSpeed = parseInt(this.value);
+            document.getElementById('speedVal').innerText = noteSpeed;
+        };
+        document.getElementById('sensInput').oninput = function() {
+            beatThreshold = parseInt(this.value);
+            let text = beatThreshold > 210 ? "Az" : (beatThreshold < 170 ? "Çok" : "Orta");
+            document.getElementById('sensVal').innerText = text;
+        };
+
+        // --- AUDIO ---
+        audioInput.addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            startBtn.innerText = "YÜKLENİYOR...";
+            const reader = new FileReader();
+            reader.onload = function(ev) {
+                const audioData = ev.target.result;
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                audioContext.decodeAudioData(audioData, function(buffer) {
+                    prepareGame(buffer);
+                });
+            };
+            reader.readAsArrayBuffer(file);
+        });
+
+        function prepareGame(buffer) {
+            startBtn.disabled = false;
+            startBtn.innerText = "BAŞLAT";
+            
+            startBtn.onclick = () => {
+                uiLayer.style.display = 'none';
+                hud.style.display = 'flex';
+                
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 256;
+                dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+                source = audioContext.createBufferSource();
+                source.buffer = buffer;
+                source.connect(analyser);
+                analyser.connect(audioContext.destination);
+                source.start(0);
+
+                gameState = 'PLAYING';
+                lastSpawnTime = Date.now();
+                gameLoop();
+
+                source.onended = () => {
+                    alert("Şarkı Bitti! Skor: " + score);
+                    location.reload();
+                };
+            };
+        }
+
+        // --- GAME LOOP ---
+        function gameLoop() {
+            if (gameState !== 'PLAYING') return;
+
+            ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+            ctx.fillStyle = '#111';
+            ctx.fillRect(0,0,canvasWidth, canvasHeight);
+
+            // Beat Detection
+            analyser.getByteFrequencyData(dataArray);
+            let sum = 0;
+            for(let i = 0; i < 20; i++) sum += dataArray[i];
+            let average = sum / 20;
+
+            let now = Date.now();
+            let timeSinceLast = now - lastSpawnTime;
+            let spawnNeeded = false;
+            
+            if (average > beatThreshold && timeSinceLast > 250) {
+                spawnNeeded = true;
+            } else if (timeSinceLast > maxSilenceDuration) {
+                spawnNeeded = true;
+            }
+
+            if (spawnNeeded) {
+                spawnNote();
+                lastSpawnTime = now;
+            }
+
+            drawLanes();
+
+            // Notes Logic
+            for (let i = notes.length - 1; i >= 0; i--) {
+                let note = notes[i];
+                note.y += noteSpeed;
+                drawNote(note);
+
+                if (note.y > canvasHeight) {
+                    notes.splice(i, 1);
+                    combo = 0;
+                    comboEl.innerText = combo;
+                    showFeedback("KAÇTI!", "red");
+                }
+            }
+            requestAnimationFrame(gameLoop);
+        }
+
+        function spawnNote() {
+            const lane = Math.floor(Math.random() * laneCount);
+            notes.push({
+                lane: lane,
+                y: -100,
+                color: lane === 0 ? '#ff0055' : (lane === 1 ? '#00d4ff' : '#ffff00')
+            });
+        }
+
+        function drawLanes() {
+            ctx.strokeStyle = '#333';
+            ctx.lineWidth = 2;
+            for(let i=1; i<laneCount; i++) {
+                ctx.beginPath();
+                ctx.moveTo(i*laneWidth, 0);
+                ctx.lineTo(i*laneWidth, canvasHeight);
+                ctx.stroke();
+            }
+
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = '#fff';
+            ctx.fillStyle = 'rgba(255,255,255,0.2)';
+            ctx.fillRect(0, hitZoneY - 20, canvasWidth, 40);
+            
+            ctx.strokeStyle = 'white';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(0, hitZoneY);
+            ctx.lineTo(canvasWidth, hitZoneY);
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+
+            for(let i=0; i<3; i++) {
+                if(lanesActive[i]) {
+                    ctx.fillStyle = 'rgba(255,255,255,0.1)';
+                    ctx.fillRect(i*laneWidth, 0, laneWidth, canvasHeight);
+                }
+            }
+        }
+
+        function drawNote(note) {
+            const x = note.lane * laneWidth + 10;
+            const w = laneWidth - 20;
+            const h = canvasHeight * 0.05;
+
+            ctx.fillStyle = note.color;
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = note.color;
+            ctx.fillRect(x, note.y, w, h);
+            
+            ctx.fillStyle = 'rgba(255,255,255,0.5)';
+            ctx.fillRect(x + 5, note.y + 5, w - 10, h/2);
+            ctx.shadowBlur = 0;
+        }
+
+        // --- CONTROLS ---
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                handleInput(e.changedTouches[i].clientX);
+            }
+        }, {passive: false});
+
+        canvas.addEventListener('mousedown', (e) => {
+            handleInput(e.clientX);
+        });
+
+        window.addEventListener('keydown', (e) => {
+            if(gameState !== 'PLAYING') return;
+            if(e.key === 'a') checkHit(0);
+            if(e.key === 's') checkHit(1);
+            if(e.key === 'd') checkHit(2);
+        });
+
+        function handleInput(xClient) {
+            if(gameState !== 'PLAYING') return;
+            let lane = Math.floor(xClient / laneWidth);
+            if(lane >= 0 && lane < 3) checkHit(lane);
+        }
+
+        function checkHit(laneIndex) {
+            lanesActive[laneIndex] = true;
+            setTimeout(() => lanesActive[laneIndex] = false, 100);
+
+            let bestNote = null;
+            let minDiff = 9999;
+            let bestIndex = -1;
+
+            for(let i=0; i<notes.length; i++) {
+                if(notes[i].lane === laneIndex) {
+                    let diff = Math.abs(notes[i].y - hitZoneY);
+                    if(diff < minDiff) {
+                        minDiff = diff;
+                        bestNote = notes[i];
+                        bestIndex = i;
+                    }
+                }
+            }
+
+            let tolerance = canvasHeight * 0.15; 
+            if(bestNote && minDiff < tolerance) {
+                notes.splice(bestIndex, 1);
+                let points = 0;
+                let text = "";
+                let color = "";
+
+                if(minDiff < tolerance * 0.3) {
+                    points = 300; text = "MÜKEMMEL!"; color = "#00d4ff";
+                } else {
+                    points = 100; text = "İYİ"; color = "#ffaa00";
+                }
+
+                combo++;
+                score += points + (combo * 10);
+                showFeedback(text, color);
+            } else {
+                combo = 0;
+                showFeedback("HATA", "gray");
+            }
+            scoreEl.innerText = score;
+            comboEl.innerText = combo;
+        }
+
+        function showFeedback(text, color) {
+            feedbackEl.innerText = text;
+            feedbackEl.style.color = color;
+            feedbackEl.style.opacity = 1;
+            feedbackEl.style.top = "40%";
+            
+            setTimeout(() => {
+                feedbackEl.style.opacity = 0;
+                feedbackEl.style.top = "50%";
+            }, 500);
+        }
+
+        // --- SERVICE WORKER REGISTRATION ---
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', function() {
+                navigator.serviceWorker.register('./sw.js').then(function(registration) {
+                    console.log('SW Başarılı: ', registration.scope);
+                }, function(err) {
+                    console.log('SW Hatası: ', err);
+                });
+            });
+        }
+    </script>
+</body>
+</html>
